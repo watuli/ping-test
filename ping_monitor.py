@@ -3,11 +3,13 @@
 import argparse
 import concurrent.futures
 import datetime
+import ipaddress
+import math
 import re
 import subprocess
 import time
-import ipaddress
-from collections import defaultdict
+
+from collections import defaultdict, deque
 
 
 # ============================================================
@@ -21,6 +23,7 @@ DEFAULT_TARGETS = [
 
 DEFAULT_INTERVAL = 1.0
 DEFAULT_TIMEOUT = 1.0
+DEFAULT_WINDOW = 60.0
 
 # InfluxDB 1.x configuration
 INFLUX_HOST = "localhost"
@@ -29,11 +32,34 @@ INFLUX_DATABASE = "pingdatabase"
 INFLUX_USERNAME = ""
 INFLUX_PASSWORD = ""
 
+
+# ============================================================
+# STATISTICS
+# ============================================================
+
+statistics = defaultdict(
+    lambda: {
+        "sent": 0,
+        "received": 0,
+        "lost": 0,
+        "min_rtt": None,
+        "max_rtt": None,
+        "total_rtt": 0.0
+    }
+)
+
+# Each entry contains:
+# (monotonic_timestamp, success)
+
+rolling_history = defaultdict(deque)
+
+
 # ============================================================
 # DEFAULT GATEWAY
 # ============================================================
 
 def get_default_gateway():
+
     try:
         result = subprocess.run(
             ["ip", "-4", "route", "show", "default"],
@@ -46,6 +72,7 @@ def get_default_gateway():
             return None
 
         for line in result.stdout.splitlines():
+
             match = re.search(
                 r"\bdefault\s+via\s+(\d+\.\d+\.\d+\.\d+)",
                 line
@@ -70,13 +97,14 @@ def ping_host(host, timeout):
         "ping",
         "-n",
         "-c", "1",
-        "-W", str(max(1, int(timeout + 0.999))),
+        "-W", str(max(1, math.ceil(timeout))),
         host
     ]
 
     start = time.monotonic()
 
     try:
+
         result = subprocess.run(
             command,
             capture_output=True,
@@ -84,11 +112,17 @@ def ping_host(host, timeout):
             timeout=timeout + 2
         )
 
-        elapsed = (time.monotonic() - start) * 1000
+        elapsed = (time.monotonic() - start) * 1000.0
+
+        # Supported examples:
+        # time=12.5 ms
+        # time=0.123 ms
+        # time<1 ms
 
         match = re.search(
-            r"time[=<]([\d.]+)\s*ms",
-            result.stdout
+            r"\btime\s*[=<]\s*(\d+(?:\.\d+)?)\s*ms\b",
+            result.stdout,
+            re.IGNORECASE
         )
 
         if result.returncode == 0 and match:
@@ -99,26 +133,34 @@ def ping_host(host, timeout):
                 "host": host,
                 "success": True,
                 "rtt": rtt,
-                "elapsed": elapsed
+                "elapsed": elapsed,
+                "timestamp": time.monotonic()
             }
 
         return {
             "host": host,
             "success": False,
             "rtt": None,
-            "elapsed": elapsed
+            "elapsed": elapsed,
+            "timestamp": time.monotonic()
         }
 
     except subprocess.TimeoutExpired:
+
+        # Measure actual elapsed time, including process overhead.
+        elapsed = (time.monotonic() - start) * 1000.0
 
         return {
             "host": host,
             "success": False,
             "rtt": None,
-            "elapsed": timeout * 1000
+            "elapsed": elapsed,
+            "timestamp": time.monotonic()
         }
 
     except Exception as error:
+
+        elapsed = (time.monotonic() - start) * 1000.0
 
         print(f"Ping error {host}: {error}")
 
@@ -126,27 +168,64 @@ def ping_host(host, timeout):
             "host": host,
             "success": False,
             "rtt": None,
-            "elapsed": 0
+            "elapsed": elapsed,
+            "timestamp": time.monotonic()
         }
 
 
 # ============================================================
-# STATISTICS
+# ROLLING PACKET LOSS
 # ============================================================
 
-statistics = defaultdict(
-    lambda: {
-        "sent": 0,
-        "received": 0,
-        "lost": 0,
-        "min_rtt": None,
-        "max_rtt": None,
-        "total_rtt": 0.0
+def prune_rolling_history(host, window, now=None):
+
+    if now is None:
+        now = time.monotonic()
+
+    history = rolling_history[host]
+
+    cutoff = now - window
+
+    while history and history[0][0] <= cutoff:
+        history.popleft()
+
+
+def get_rolling_statistics(host, window, now=None):
+
+    if now is None:
+        now = time.monotonic()
+
+
+    prune_rolling_history(host, window, now)
+
+    history = rolling_history[host]
+
+    sent = len(history)
+
+    received = sum(
+        1 for _, success in history if success
+    )
+
+    lost = sent - received
+
+    if sent > 0:
+        loss = (lost / sent) * 100.0
+    else:
+        loss = 0.0
+
+    return {
+        "sent": sent,
+        "received": received,
+        "lost": lost,
+        "loss": loss
     }
-)
 
 
-def update_statistics(result):
+# ============================================================
+# UPDATE STATISTICS
+# ============================================================
+
+def update_statistics(result, window):
 
     host = result["host"]
     stats = statistics[host]
@@ -165,19 +244,38 @@ def update_statistics(result):
             stats["min_rtt"] = rtt
         else:
             stats["min_rtt"] = min(
-                stats["min_rtt"], rtt
+                stats["min_rtt"],
+                rtt
             )
 
         if stats["max_rtt"] is None:
             stats["max_rtt"] = rtt
         else:
             stats["max_rtt"] = max(
-                stats["max_rtt"], rtt
+                stats["max_rtt"],
+                rtt
             )
 
     else:
         stats["lost"] += 1
 
+    rolling_history[host].append(
+        (
+            result["timestamp"],
+            result["success"]
+        )
+    )
+
+    prune_rolling_history(
+        host,
+        window,
+        result["timestamp"]
+    )
+
+
+# ============================================================
+# CUMULATIVE PACKET LOSS
+# ============================================================
 
 def get_packet_loss(host):
 
@@ -187,17 +285,20 @@ def get_packet_loss(host):
         return 0.0
 
     return (
-        stats["lost"] /
-        stats["sent"]
-    ) * 100
+        stats["lost"] / stats["sent"]
+    ) * 100.0
 
 
-def print_statistics():
+# ============================================================
+# PRINT STATISTICS
+# ============================================================
+
+def print_statistics(window):
 
     print("\n")
-    print("=" * 75)
+    print("=" * 80)
     print("PING MONITOR STATISTICS")
-    print("=" * 75)
+    print("=" * 80)
 
     for host, stats in statistics.items():
 
@@ -207,34 +308,43 @@ def print_statistics():
 
         loss = get_packet_loss(host)
 
+        rolling = get_rolling_statistics(
+            host,
+            window
+        )
+
         if received > 0:
 
-            avg = (
-                stats["total_rtt"] /
-                received
-            )
-
+            avg = stats["total_rtt"] / received
             min_rtt = stats["min_rtt"]
             max_rtt = stats["max_rtt"]
 
         else:
 
-            avg = 0
-            min_rtt = 0
-            max_rtt = 0
+
+            avg = 0.0
+            min_rtt = 0.0
+            max_rtt = 0.0
 
         print(f"\nHost: {host}")
 
-        print(f"  Sent:       {sent}")
-        print(f"  Received:   {received}")
-        print(f"  Lost:       {lost}")
-        print(f"  Loss:       {loss:.2f} %")
+        print("\nCumulative statistics:")
+        print(f" Sent       : {sent}")
+        print(f" Received   : {received}")
+        print(f" Lost       : {lost}")
+        print(f" Loss       : {loss:.2f} %")
 
-        print(f"  Min RTT:    {min_rtt:.2f} ms")
-        print(f"  Avg RTT:    {avg:.2f} ms")
-        print(f"  Max RTT:    {max_rtt:.2f} ms")
+        print(f" Min RTT    : {min_rtt:.2f} ms")
+        print(f" Avg RTT    : {avg:.2f} ms")
+        print(f" Max RTT    : {max_rtt:.2f} ms")
 
-    print("=" * 75)
+        print(f"\nRolling {window:g}-second statistics:")
+        print(f" Sent       : {rolling['sent']}")
+        print(f" Received   : {rolling['received']}")
+        print(f" Lost       : {rolling['lost']}")
+        print(f" Loss       : {rolling['loss']:.2f} %")
+
+    print("=" * 80)
 
 
 # ============================================================
@@ -244,7 +354,9 @@ def print_statistics():
 def initialize_influx():
 
     try:
+
         from influxdb import InfluxDBClient
+
 
         client = InfluxDBClient(
             host=INFLUX_HOST,
@@ -255,57 +367,57 @@ def initialize_influx():
             timeout=5
         )
 
-        client.create_database(
-            INFLUX_DATABASE
-        )
-
-        client.switch_database(
-            INFLUX_DATABASE
-        )
+        client.create_database(INFLUX_DATABASE)
+        client.switch_database(INFLUX_DATABASE)
 
         print(
             f"InfluxDB connected: "
             f"{INFLUX_HOST}:{INFLUX_PORT}"
         )
 
-        print(
-            f"Database: {INFLUX_DATABASE}"
-        )
+        print(f"Database: {INFLUX_DATABASE}")
 
         return client
 
     except Exception as error:
 
-        print(
-            f"InfluxDB connection failed: {error}"
-        )
+        print(f"InfluxDB connection failed: {error}")
 
         return None
 
 
-def write_influx(client, result):
+def write_influx(client, result, rolling):
 
     if client is None:
         return
 
     host = result["host"]
-
     stats = statistics[host]
 
-    loss = get_packet_loss(host)
+    cumulative_loss = get_packet_loss(host)
 
     fields = {
         "success": int(result["success"]),
-        "packet_loss": float(loss),
-        "sent": stats["sent"],
-        "received": stats["received"],
-        "lost": stats["lost"]
+
+        # Actual elapsed time for every ping attempt
+        "elapsed_ms": float(result["elapsed"]),
+
+        # Cumulative statistics
+        "packet_loss": float(cumulative_loss),
+        "sent": int(stats["sent"]),
+        "received": int(stats["received"]),
+        "lost": int(stats["lost"]),
+
+        # Rolling-window statistics
+        "rolling_packet_loss": float(rolling["loss"]),
+        "rolling_sent": int(rolling["sent"]),
+        "rolling_received": int(rolling["received"]),
+        "rolling_lost": int(rolling["lost"])
     }
 
+    # Only store real ICMP RTT values.
     if result["rtt"] is not None:
-        fields["rtt_ms"] = float(
-            result["rtt"]
-        )
+        fields["rtt_ms"] = float(result["rtt"])
 
     json_body = [
         {
@@ -321,13 +433,12 @@ def write_influx(client, result):
     ]
 
     try:
+
         client.write_points(json_body)
 
     except Exception as error:
 
-        print(
-            f"InfluxDB write error: {error}"
-        )
+        print(f"InfluxDB write error: {error}")
 
 
 # ============================================================
@@ -337,61 +448,76 @@ def write_influx(client, result):
 def main():
 
     parser = argparse.ArgumentParser(
-        description="Multi-host ping monitor"
+        description=(
+            "Multi-host ping monitor with "
+            "rolling packet-loss statistics"
+        )
     )
 
     parser.add_argument(
         "--interval",
         type=float,
         default=DEFAULT_INTERVAL,
-        help="Ping interval in seconds"
+        help="Ping interval in seconds (default: 1)"
     )
 
     parser.add_argument(
         "--timeout",
         type=float,
         default=DEFAULT_TIMEOUT,
-        help="Ping timeout in seconds"
+        help="Ping timeout in seconds (default: 1)"
+    )
+
+    parser.add_argument(
+        "--window",
+        type=float,
+        default=DEFAULT_WINDOW,
+        help="Rolling packet-loss window in seconds (default: 60)"
     )
 
     parser.add_argument(
         "--targets",
         nargs="+",
         default=DEFAULT_TARGETS,
-        help="Additional ping targets"
+        help="Additional IPv4 ping targets"
     )
 
     parser.add_argument(
         "--influx",
         action="store_true",
-        help="Enable InfluxDB logging"
+        help="Enable InfluxDB 1.x logging"
     )
 
     args = parser.parse_args()
 
-    if args.interval <= 0:
-        parser.error("--interval must be greater than zero")
+    for name in ("interval", "timeout", "window"):
 
-    if args.timeout <= 0:
-        parser.error("--timeout must be greater than zero")
+        value = getattr(args, name)
+
+        if not math.isfinite(value) or value <= 0:
+
+            parser.error(
+                f"--{name} must be a finite number greater than zero"
+            )
 
     for target in args.targets:
+
         try:
-            ipaddress.ip_address(target)
+            ipaddress.IPv4Address(target)
+
         except ValueError:
             parser.error(
-                f"Invalid IP address: {target}"
+                f"Invalid IPv4 address: {target}"
             )
 
     gateway = get_default_gateway()
 
     if gateway is None:
+
         print("ERROR: Default gateway not found")
         return
 
     targets = [gateway] + args.targets
-
-    # Remove duplicate targets while preserving order
     targets = list(dict.fromkeys(targets))
 
     influx_client = None
@@ -400,19 +526,20 @@ def main():
         influx_client = initialize_influx()
 
     print("\n")
-    print("=" * 75)
+    print("=" * 100)
     print("MULTI HOST PING MONITOR")
-    print("=" * 75)
+    print("=" * 100)
 
     print(f"Default gateway : {gateway}")
     print(f"Targets         : {targets}")
     print(f"Interval        : {args.interval} s")
     print(f"Timeout         : {args.timeout} s")
+    print(f"Rolling window  : {args.window} s")
     print(f"InfluxDB        : {args.influx}")
 
-    print("=" * 75)
+    print("=" * 100)
     print("Press CTRL+C to stop")
-    print("=" * 75)
+    print("=" * 100)
 
     executor = concurrent.futures.ThreadPoolExecutor(
         max_workers=len(targets)
@@ -435,28 +562,33 @@ def main():
 
             results = []
 
-            for future in concurrent.futures.as_completed(
-                futures
-            ):
-
-                result = future.result()
-
-                results.append(result)
+            for future in concurrent.futures.as_completed(futures):
+                results.append(future.result())
 
             timestamp = datetime.datetime.now().strftime(
                 "%Y-%m-%d %H:%M:%S"
             )
 
-            for result in sorted(
-                results,
-                key=lambda x: targets.index(x["host"])
-            ):
+            results_by_host = {
+                result["host"]: result
+                for result in results
+            }
 
-                update_statistics(result)
+            for host in targets:
 
-                host = result["host"]
+                result = results_by_host[host]
 
-                loss = get_packet_loss(host)
+                update_statistics(
+                    result,
+                    args.window
+                )
+
+                cumulative_loss = get_packet_loss(host)
+
+                rolling = get_rolling_statistics(
+                    host,
+                    args.window
+                )
 
                 if result["success"]:
 
@@ -469,30 +601,35 @@ def main():
                 else:
 
                     status = "TIMEOUT"
-                    rtt_text = "-"
+
+                    # Display actual elapsed time on failure.
+                    rtt_text = (
+                        f"{result['elapsed']:.2f} ms"
+                    )
 
                 print(
                     f"{timestamp} | "
                     f"{host:<15} | "
                     f"{status:<7} | "
                     f"RTT: {rtt_text:<10} | "
-                    f"Loss: {loss:6.2f}%"
+                    f"Loss total: {cumulative_loss:6.2f}% | "
+                    f"Loss {args.window:g}s: {rolling['loss']:6.2f}% "
+                    f"({rolling['lost']}/{rolling['sent']})"
                 )
 
                 if influx_client is not None:
 
                     write_influx(
                         influx_client,
-                        result
+                        result,
+                        rolling
                     )
 
-            print("-" * 75, flush=True)
+            print("-" * 100, flush=True)
 
             next_run += args.interval
 
-            sleep_time = (
-                next_run - time.monotonic()
-            )
+            sleep_time = next_run - time.monotonic()
 
             if sleep_time > 0:
                 time.sleep(sleep_time)
@@ -502,8 +639,7 @@ def main():
     except KeyboardInterrupt:
 
         print("\nStopping ping monitor...")
-
-        print_statistics()
+        print_statistics(args.window)
 
     finally:
 
