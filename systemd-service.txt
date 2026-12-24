@@ -1,0 +1,36 @@
+sudo nano /etc/systemd/system/ping-monitor.service
+
+[Unit]
+Description=Multi-Host Ping Monitor with InfluxDB Logging
+Wants=network-online.target
+After=network-online.target influxdb.service
+
+[Service]
+Type=simple
+
+User=mice
+Group=mice
+
+WorkingDirectory=/home/mice/repos/ping-test
+
+ExecStart=/home/mice/repos/ping-test/.venv/bin/python3 /home/mice/repos/ping-test/ping_monitor.py --interval 1 --timeout 1 --window 60 --influx
+
+Restart=always
+RestartSec=5
+
+Environment=PYTHONUNBUFFERED=1
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+
+
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now ping-monitor.service
+
+sudo systemctl status ping-monitor.service
+
+journalctl -u ping-monitor.service -f
